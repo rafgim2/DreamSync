@@ -46,14 +46,15 @@ select,button{margin:8px 4px;vertical-align:middle;}
 .spacer{margin-top:-10px;display:block;}
 footer{padding-top:18px;margin-top:24px;border-top:1px solid var(--line);font-size:.84rem;}
 @media(max-width:420px){.container{padding:18px 12px;} h1{margin-top:20px!important;}select{display:block;width:100%;margin:12px 0;} #termometro-scale{font-size:.64rem;}}
+[hidden]{display:none!important}.historial-item{border:0;background:transparent;text-align:left;padding:3px 4px;min-height:44px;width:100%;}#midi-input{max-width:100%;}#midi-retry{font-size:.85rem}
 </style>
 </head>
 <body>
 <div class="container" id="container">
     <!-- Language switcher dentro del contenedor, esquina superior derecha -->
     <div id="language-switcher">
-        <img src="https://cdn-icons-png.flaticon.com/512/197/197593.png" alt="Español" onclick="cambiarIdioma('es')" style="cursor:pointer; width:20px; margin-right:5px;">
-        <img src="https://cdn-icons-png.flaticon.com/512/197/197374.png" alt="English" onclick="cambiarIdioma('en')" style="cursor:pointer; width:20px;">
+        <img src="https://cdn-icons-png.flaticon.com/512/197/197593.png" alt="Español" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cambiarIdioma('es')}" onclick="cambiarIdioma('es')" style="cursor:pointer; width:20px; margin-right:5px;">
+        <img src="https://cdn-icons-png.flaticon.com/512/197/197374.png" alt="English" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cambiarIdioma('en')}" onclick="cambiarIdioma('en')" style="cursor:pointer; width:20px;">
     </div>
     
     <h1 data-i18n="title">-DreamSync-</h1>
@@ -61,9 +62,10 @@ footer{padding-top:18px;margin-top:24px;border-top:1px solid var(--line);font-si
 
     <div>
         <span data-i18n="midiDeviceLabel">Dispositivo MIDI:</span> 
-        <span id="midi-device">Ninguno</span><br>
+        <span id="midi-device" role="status" aria-live="polite">Ninguno</span><br>
+        <select id="midi-input" aria-label="Entrada MIDI" hidden></select><button id="midi-retry" type="button" data-i18n="retry">Conectar MIDI</button><br>
         <span data-i18n="precisionLabel">Precisión:</span>
-        <select id="precision">
+        <select id="precision" aria-label="Precisión / Precision">
             <option value="15" data-i18n="optionProfessional">Profesional (15 ms)</option>
             <option value="30" data-i18n="optionAdvanced">Avanzado (30 ms)</option>
             <option value="50" data-i18n="optionIntermediate">Intermedio (50 ms)</option>
@@ -72,11 +74,11 @@ footer{padding-top:18px;margin-top:24px;border-top:1px solid var(--line);font-si
         </select>
         <span class="spacer"></span>
         <br>
-        <strong><span data-i18n="errorsLabel">Fallos:</span></strong> <span id="contador">0</span><br>
+        <strong><span data-i18n="errorsLabel">Fallos:</span></strong> <span id="contador" aria-live="polite">0</span><br>
         <strong><span data-i18n="dreamsyncTimeLabel">DreamSync Time:</span></strong> <span id="dreamsync-time">0 ms</span>
         <span class="spacer"></span>
         <br>
-        <button id="btn-iniciar" onclick="iniciarMedicion()" data-i18n="start">Empezar</button>
+        <button id="btn-iniciar" disabled onclick="iniciarMedicion()" data-i18n="start">Empezar</button>
         <button id="btn-terminar" onclick="pararMedicion()" data-i18n="stop">Terminar</button>
     </div>
 
@@ -91,7 +93,7 @@ footer{padding-top:18px;margin-top:24px;border-top:1px solid var(--line);font-si
         <!-- Gráfico: se muestra al terminar la medición -->
         <canvas id="grafico" style="display: none;"></canvas>
         <!-- Elemento para mostrar la media -->
-        <p id="media-resultados" style="display: block; font-weight: bold;">Media: 0 ms</p>
+        <p id="media-resultados" aria-live="polite" style="display: block; font-weight: bold;">Media: 0 ms</p>
     </div>
 
     <h3 data-i18n="recordingHistory">Historial de grabaciones</h3>
@@ -113,6 +115,7 @@ footer{padding-top:18px;margin-top:24px;border-top:1px solid var(--line);font-si
 
 <script>
 let currentLanguage = 'es';
+let midiAccess=null, activeInput=null, preferredInput="", midiState="none", midiPending=false;
 let midiendo = false, notaBuffer = [], tiempos = [], contadorFallos = 0, registros = [], chart = null, blinkInterval = null;
 
 document.addEventListener("DOMContentLoaded", function() {
@@ -123,32 +126,55 @@ document.addEventListener("DOMContentLoaded", function() {
     document.querySelector('button.borrar').disabled = false;
 });
 
-navigator.requestMIDIAccess().then(midi => {
-    midi.inputs.forEach(input => {
-        input.onmidimessage = getMIDIMessage;
-        document.getElementById('midi-device').textContent = input.name;
-    });
-
-    midi.onstatechange = e => {
-        if (e.port.type === 'input') {
-            document.getElementById('midi-device').textContent =
-                e.port.state === 'connected' ? e.port.name : 'Desconectado';
-        }
-    };
-}, () => alert('No se pudo acceder al MIDI'));
+const midiSelect=document.getElementById('midi-input'), midiRetry=document.getElementById('midi-retry');
+function refreshMidiStatus(){
+ const name=activeInput?.name;document.getElementById('midi-device').textContent=name||translations[currentLanguage][midiState]||translations[currentLanguage].none;
+ document.getElementById('btn-iniciar').disabled=midiendo||!activeInput;
+ midiRetry.hidden=!!activeInput;midiRetry.disabled=midiPending;
+}
+function bindInput(input){
+ if(activeInput===input)return;
+ if(activeInput)activeInput.onmidimessage=null;
+ activeInput=input||null;notaBuffer=[];
+ if(activeInput){preferredInput=activeInput.id;activeInput.onmidimessage=getMIDIMessage;}
+ else if(midiendo)pararMedicion();
+ refreshMidiStatus();
+}
+function refreshInputs(){
+ const inputs=Array.from(midiAccess?.inputs?.values()||[]).filter(p=>p.state!=='disconnected');
+ const previous=preferredInput; midiSelect.replaceChildren();
+ for(const input of inputs){const opt=document.createElement('option');opt.value=input.id;opt.textContent=input.name||input.id;midiSelect.append(opt);}
+ const chosen=inputs.find(i=>i.id===previous)||(!previous?inputs[0]:null)||null;
+ if(!chosen&&inputs.length){const opt=document.createElement('option');opt.value='';opt.textContent=translations[currentLanguage].choose; midiSelect.prepend(opt);}
+ midiSelect.value=chosen?.id||'';midiSelect.hidden=inputs.length<=1&&!!chosen||!inputs.length;midiSelect.disabled=midiendo;
+ midiState=inputs.length?'choose':'none';bindInput(chosen);refreshMidiStatus();
+}
+async function connectMIDI(){
+ if(midiPending)return;
+ if(!navigator.requestMIDIAccess){midiState='unsupported';refreshMidiStatus();return;}
+ midiPending=true;midiState='connecting';refreshMidiStatus();
+ try{if(midiAccess)midiAccess.onstatechange=null;midiAccess=await navigator.requestMIDIAccess();midiAccess.onstatechange=refreshInputs;refreshInputs();}
+ catch{midiState='denied';bindInput(null);}
+ finally{midiPending=false;refreshMidiStatus();}
+}
+midiSelect.addEventListener('change',()=>bindInput(midiAccess?.inputs.get(midiSelect.value)));
+midiRetry.addEventListener('click',connectMIDI);
+document.addEventListener('DOMContentLoaded',connectMIDI);
 
 function getMIDIMessage(msg) {
-    if (!midiendo || msg.data[0] !== 144 || msg.data[2] === 0) return;
-    const tiempoActual = performance.now();
+    if (!midiendo || (msg.data[0]&0xf0) !== 0x90 || !(msg.data[2]>0)) return;
+    const tiempoActual = Number.isFinite(msg.timeStamp)&&msg.timeStamp>0?msg.timeStamp:performance.now();
+    const pitch=msg.data[1];
     const container = document.getElementById('container');
     if (notaBuffer.length === 0) {
-        notaBuffer.push(tiempoActual);
+        notaBuffer.push({time:tiempoActual,pitch});
     } else {
-        const diff = Math.abs(tiempoActual - notaBuffer[0]);
+        const diff = Math.abs(tiempoActual - notaBuffer[0].time);
         if (diff > 150) {
-            notaBuffer = [tiempoActual];
+            notaBuffer = [{time:tiempoActual,pitch}];
             return;
         }
+        if(pitch===notaBuffer[0].pitch){notaBuffer=[{time:tiempoActual,pitch}];return;}
         tiempos.push(diff);
         document.getElementById('dreamsync-time').textContent = diff.toFixed(0) + ' ms';
         updateThermometer(diff);
@@ -165,7 +191,7 @@ function getMIDIMessage(msg) {
             let media = tiempos.reduce((a, b) => a + b, 0) / tiempos.length;
             const mediaElem = document.getElementById('media-resultados');
             mediaElem.style.display = 'block';
-            mediaElem.textContent = 'Media: ' + media.toFixed(0) + ' ms';
+            mediaElem.textContent = translations[currentLanguage].mean+': ' + media.toFixed(0) + ' ms';
         }
     }
 }
@@ -211,12 +237,14 @@ function reproducirClic() {
 }
 
 function iniciarMedicion() {
+    if(midiendo||!activeInput)return;
     reproducirClic();
-    if(chart) chart.destroy();
+    if(chart){chart.destroy();chart=null;}
     tiempos = []; 
     contadorFallos = 0; 
     notaBuffer = []; 
     midiendo = true;
+    midiSelect.disabled=true;document.getElementById('precision').disabled=true;
     document.getElementById('contador').textContent = 0;
     document.getElementById('dreamsync-time').textContent = '0 ms';
     document.getElementById('container').style.backgroundColor = "#1a2228";
@@ -226,7 +254,7 @@ function iniciarMedicion() {
     // Mostrar la media desde el inicio
     const mediaElem = document.getElementById('media-resultados');
     mediaElem.style.display = 'block';
-    mediaElem.textContent = 'Media: 0 ms';
+    mediaElem.textContent = translations[currentLanguage].mean+': 0 ms';
     document.getElementById('termometro-bar').style.width = '0%';
     document.getElementById('termometro-bar').style.backgroundColor = 'green';
     updateScale();
@@ -242,8 +270,9 @@ function iniciarMedicion() {
 }
 
 function pararMedicion() {
+    if(!midiendo)return;
     reproducirClic();
-    midiendo = false;
+    midiendo = false;notaBuffer=[];midiSelect.disabled=false;document.getElementById('precision').disabled=false;
     clearInterval(blinkInterval);
     document.getElementById('btn-iniciar').classList.remove('grabando');
     document.getElementById('btn-terminar').style.backgroundColor = "#89403e";
@@ -251,11 +280,11 @@ function pararMedicion() {
     document.getElementById('termometro-scale').style.display = 'none';
     document.getElementById('grafico').style.display = 'block';
     mostrarGrafico();
-    guardarRegistro();
+    if(tiempos.length)guardarRegistro();
     document.getElementById('container').style.backgroundColor = "#1a2228";
     
     // Habilitar "Empezar" y deshabilitar "Terminar"
-    document.getElementById('btn-iniciar').disabled = false;
+    refreshMidiStatus();
     document.getElementById('btn-terminar').disabled = true;
     // Habilitar el botón "Borrar historial" al finalizar la grabación
     document.querySelector('button.borrar').disabled = false;
@@ -265,7 +294,8 @@ function mostrarGrafico(tiemposMostrar = tiempos, precisionMostrar) {
     const precision = precisionMostrar || +document.getElementById('precision').value;
     if(chart) chart.destroy();
     
-    chart = new Chart(document.getElementById('grafico'), {
+    chart=null;
+    if(typeof Chart==='function') chart = new Chart(document.getElementById('grafico'), {
         type: 'bar',
         data: {
             labels: tiemposMostrar.map((_, i) => i + 1),
@@ -278,13 +308,14 @@ function mostrarGrafico(tiemposMostrar = tiempos, precisionMostrar) {
         options: { plugins: { legend: { labels: { color:'#f2ece0' } } }, scales: { x:{ ticks:{color:'#c2c6c3'},grid:{color:'#d8b98b20'} }, y:{ ticks:{color:'#c2c6c3'},grid:{color:'#d8b98b20'} } } }
     });
     
+    const canvas=document.getElementById('grafico');canvas.style.display=typeof Chart==='function'?'block':'none';
     let media = 0;
     if(tiemposMostrar.length > 0) {
         media = tiemposMostrar.reduce((a, b) => a + b, 0) / tiemposMostrar.length;
     }
     const mediaElem = document.getElementById('media-resultados');
     mediaElem.style.display = 'block';
-    mediaElem.textContent = 'Media: ' + media.toFixed(0) + ' ms';
+    mediaElem.textContent = translations[currentLanguage].mean+': ' + media.toFixed(0) + ' ms';
 }
 
 function guardarRegistro() {
@@ -310,31 +341,36 @@ function guardarRegistro() {
         valorPrecision, 
         media: media.toFixed(0) 
     });
-    localStorage.setItem('dreamsync-registros', JSON.stringify(registros));
+    try{localStorage.setItem('dreamsync-registros',JSON.stringify(registros));}catch{}
+    renderHistorial();
+    return;
     actualizarHistorial();
 }
 
-function actualizarHistorial() {
-    registros = JSON.parse(localStorage.getItem('dreamsync-registros')) || [];
-    document.getElementById('historial').innerHTML = registros.map((r, i) => 
-        `<li class="historial-item" onclick="mostrarGraficoHistorico(${i})">
-            ${r.fecha}: ${translations[currentLanguage].errorsLabel} ${r.fallos}, ${translations[currentLanguage].levelLabel} ${translations[currentLanguage][r.nivel]}, Media ${r.media} ms
-         </li>`
-    ).join('');
+function actualizarHistorial(){
+ try{const parsed=JSON.parse(localStorage.getItem('dreamsync-registros')||'[]');if(Array.isArray(parsed))registros=parsed.filter(r=>r&&Array.isArray(r.tiempos)&&r.tiempos.every(Number.isFinite));}catch{}
+ renderHistorial();
+}
+function renderHistorial(){
+ const list=document.getElementById('historial');list.replaceChildren();
+ registros.forEach((r,i)=>{
+  const li=document.createElement('li'),button=document.createElement('button');button.type='button';button.className='historial-item';
+  button.textContent=r.fecha+': '+translations[currentLanguage].errorsLabel+' '+r.fallos+', '+translations[currentLanguage].levelLabel+' '+(translations[currentLanguage][r.nivel]||'')+', '+translations[currentLanguage].mean+' '+r.media+' ms';
+  button.disabled=midiendo;button.addEventListener('click',()=>mostrarGraficoHistorico(i));li.append(button);list.append(li);
+ });
 }
 
 function mostrarGraficoHistorico(index) {
     // Bloquear la acción si se está grabando
     if(midiendo) return;
-    if(chart) chart.destroy();
     mostrarGrafico(registros[index].tiempos, registros[index].valorPrecision);
 }
 
 function borrarHistorial(){
-    localStorage.removeItem('dreamsync-registros');
+    if(midiendo)return;try{localStorage.removeItem('dreamsync-registros');}catch{}
     registros = [];
-    actualizarHistorial();
-    if(chart) chart.destroy();
+    renderHistorial();
+    if(chart){chart.destroy();chart=null;}document.getElementById('grafico').style.display='none';document.getElementById('media-resultados').textContent=translations[currentLanguage].mean+': 0 ms';
 }
 
 //////////////////////////
@@ -346,7 +382,7 @@ const translations = {
         title: "-DreamSync-",
         subtitle: "Medidor de simultaneidad",
         midiDeviceLabel: "Dispositivo MIDI:",
-        none: "Ninguno",
+        none: "No se detecta un teclado MIDI", retry:'Conectar MIDI', choose:'Selecciona una entrada MIDI', unsupported:'Este navegador no dispone de Web MIDI. En iPhone/iPad utiliza MIDIWeb Browser.', denied:'Permiso MIDI no disponible. Inténtalo otra vez.', connecting:'Conectando…', mean:'Media',
         precisionLabel: "Precisión:",
         errorsLabel: "Fallos:",
         dreamsyncTimeLabel: "DreamSync Time:",
@@ -366,7 +402,7 @@ const translations = {
         title: "-DreamSync-",
         subtitle: "Simultaneity Meter",
         midiDeviceLabel: "MIDI Device:",
-        none: "None",
+        none: "No MIDI keyboard detected", retry:'Connect MIDI', choose:'Choose a MIDI input', unsupported:'Web MIDI unavailable. On iPhone/iPad, use MIDIWeb Browser.', denied:'MIDI permission unavailable. Try again.', connecting:'Connecting…', mean:'Average',
         precisionLabel: "Precision:",
         errorsLabel: "Errors:",
         dreamsyncTimeLabel: "DreamSync Time:",
@@ -385,7 +421,7 @@ const translations = {
 };
 
 function cambiarIdioma(lang) {
-    currentLanguage = lang;
+    currentLanguage = lang;document.documentElement.lang=lang;
     document.querySelectorAll('[data-i18n]').forEach(el => {
         const key = el.getAttribute('data-i18n');
         if (translations[lang] && translations[lang][key]) {
@@ -398,7 +434,7 @@ function cambiarIdioma(lang) {
           midiDeviceElem.textContent = translations[lang]['none'];
        }
     }
-    actualizarHistorial();
+    refreshMidiStatus();renderHistorial();
 }
 
 window.onload = function() {
